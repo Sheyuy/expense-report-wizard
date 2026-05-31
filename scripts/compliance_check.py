@@ -52,6 +52,8 @@ policy.json 格式（从用户财务制度中提取）：
     "vendor": "12306",
     "invoice_id": "E123456789",
     "headcount": null,
+    "companions": [],          // 同行人姓名列表，如 ["李明", "王芳"]
+    "roommates": [],          // 同住人姓名列表，如 ["张三"]
     "city": "北京",
     "invoice_type": "增值税电子发票",
     "invoice_header": "XX科技有限公司",
@@ -355,19 +357,21 @@ def check_dining_per_capita(invoices, policy=None):
     
     for inv in dining:
         amount = inv["amount"]
-        headcount = inv.get("headcount")
-        
-        if not headcount:
-            results.append({
-                "level": "warn",
-                "invoice": inv,
-                "msg": f"[数据不足] 缺少用餐人数，无法计算人均（金额 ¥{amount:.2f}）→ 请补充人数",
-                "source": ""
-            })
-            continue
+        headcount = inv.get("headcount") or 1   # 默认为 1 人
+        companions = inv.get("companions", [])
+        headcount_source = "口述" if inv.get("headcount") else "默认1人"
         
         per_capita = amount / headcount
         is_reception = headcount > 3 or "接待" in inv.get("description", "")
+        
+        # 同行人缺失提醒（人数 > 1 但无同行人记录）
+        if headcount > 1 and not companions:
+            results.append({
+                "level": "warn",
+                "invoice": inv,
+                "msg": f"[同行人缺失] 用餐 {headcount} 人但未标注同行人姓名（{headcount_source}）→ 建议补充（便于证明非私人宴请）",
+                "source": ""
+            })
         
         if is_reception and reception_limit:
             if per_capita > reception_limit:

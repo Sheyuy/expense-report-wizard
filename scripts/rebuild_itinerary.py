@@ -147,16 +147,23 @@ def build_day_section(date, day_invoices, day_meetings=None):
         desc = inv.get("description", "")
         vendor = inv.get("vendor", "")
         headcount = inv.get("headcount")
-        
+
         parts = [f"- {icon} **{inv['category']}**：{desc}"]
         if vendor and vendor not in desc:
             parts[0] += f"（{vendor}）"
         parts[0] += f" — {amount_str}"
-        
+
+        # 人数/同行人/同住人标注
+        companions = inv.get("companions", [])
+        roommates = inv.get("roommates", [])
+        if inv["category"] == "交通" and companions:
+            parts[0] += f"，**同行人：{', '.join(companions)}**"
+        if inv["category"] == "住宿" and roommates:
+            parts[0] += f"，**同住人：{', '.join(roommates)}**"
         if headcount and inv["category"] == "餐饮":
             per_capita = inv["amount"] / headcount
             parts[0] += f"（{headcount}人，人均¥{per_capita:.0f}）"
-        
+
         lines.append(parts[0])
     
     lines.append(f"  > 当日小计：{format_amount(total)}")
