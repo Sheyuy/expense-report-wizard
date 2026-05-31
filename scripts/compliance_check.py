@@ -338,15 +338,15 @@ def check_dining_per_capita(invoices, policy=None):
     """
     results = []
     dining = [inv for inv in invoices if inv["category"] == "餐饮" and inv.get("is_valid_invoice", True)]
-    
+
     if not dining:
         return results
-    
+
     work_meal_limit = get_policy_value(policy, "work_meal_limit")
     reception_limit = get_policy_value(policy, "reception_meal_limit")
     work_meal_warn = get_policy_value(policy, "work_meal_warn")
     source = policy.get("source", "用户口述") if policy else ""
-    
+
     if work_meal_limit is None and reception_limit is None:
         results.append({
             "level": "skip",
@@ -354,25 +354,15 @@ def check_dining_per_capita(invoices, policy=None):
             "msg": "[缺少依据] 未提供财务制度，餐饮人均检查跳过 → 如需检查，请提供贵司餐饮标准"
         })
         return results
-    
+
     for inv in dining:
         amount = inv["amount"]
         headcount = inv.get("headcount") or 1   # 默认为 1 人
-        companions = inv.get("companions", [])
         headcount_source = "口述" if inv.get("headcount") else "默认1人"
-        
+
         per_capita = amount / headcount
         is_reception = headcount > 3 or "接待" in inv.get("description", "")
-        
-        # 同行人缺失提醒（人数 > 1 但无同行人记录）
-        if headcount > 1 and not companions:
-            results.append({
-                "level": "warn",
-                "invoice": inv,
-                "msg": f"[同行人缺失] 用餐 {headcount} 人但未标注同行人姓名（{headcount_source}）→ 建议补充（便于证明非私人宴请）",
-                "source": ""
-            })
-        
+
         if is_reception and reception_limit:
             if per_capita > reception_limit:
                 results.append({
@@ -396,7 +386,48 @@ def check_dining_per_capita(invoices, policy=None):
                     "msg": f"[餐饮注意] 工作餐人均 ¥{per_capita:.0f}（{headcount}人 ¥{amount:.2f}），接近上限 → 请确认",
                     "source": f"依据：{source}，注意阈值¥{work_meal_warn}/人"
                 })
-    
+
+    return results
+
+
+# ── 2.5 同行人/同住人缺失检测（结构化检查，始终执行） ─────────────
+def check_companion_missing(invoices):
+    """
+    检查多人餐饮/交通/住宿是否有同行人/同住人记录。
+    始终执行，不依赖财务制度。
+    """
+    results = []
+
+    for inv in invoices:
+        if inv.get("category") == "交通":
+            companions = inv.get("companions", [])
+            if companions:
+                continue
+            # 交通默认 1 人，不强制要求同行人，跳过
+            continue
+
+        if inv.get("category") == "住宿":
+            roommates = inv.get("roommates", [])
+            if roommates:
+                continue
+            # 住宿默认 1 人，不强制要求同住人，跳过
+            continue
+
+        if inv.get("category") == "餐饮":
+            headcount = inv.get("headcount") or 1
+            if headcount <= 1:
+                continue
+            companions = inv.get("companions", [])
+            if companions:
+                continue
+            # 多人用餐无同行人记录
+            results.append({
+                "level": "warn",
+                "invoice": inv,
+                "msg": f"[同行人缺失] 用餐 {headcount} 人但未标注同行人姓名 → 建议补充（便于证明非私人宴请）",
+                "source": ""
+            })
+
     return results
 
 
@@ -598,7 +629,11 @@ def run_all_checks(invoices, args, policy=None):
             trip_start=getattr(args, "trip_start", ""),
             trip_end=getattr(args, "trip_end", "")
         )
-    
+
+    # 同行人/同住人缺失检测（结构化检查，始终执行）
+    if check_type in ("all", "companion"):
+        report["companion_missing"] = check_companion_missing(invoices)
+
     # 阈值检查（需要政策依据）
     if check_type in ("all", "dining"):
         report["dining_issues"] = check_dining_per_capita(invoices, policy=policy)
@@ -737,6 +772,9 @@ def print_summary_table(report):
     print(f"| 餐饮人均 | 阈值 | {dining_status} | {'跳过' if dining_skipped else f'🟡{len(warns)} 🔴{len(errors)}'} |")
     print(f"| 住宿缺失 | 结构化 | {acc_status} | {len(acc_gaps)} 天 |")
     print(f"| 交通断链 | 结构化 | {trans_status} | {len(trans_gaps)} 处 |")
+    companion_missing = report.get("companion_missing", [])
+    companion_status = "✅" if not companion_missing else f"⚠️ {len(companion_missing)} 条"
+    print(f"| 同行人缺失 | 数据关联 | {companion_status} | {'全部已标注' if not companion_missing else f'{len(companion_missing)} 条缺失'} |")
     print(f"| 大额单笔 | 阈值 | {large_status} | {'跳过' if large_skipped else f'{len(large)} 张'} |")
 
 
@@ -829,6 +867,15 @@ def print_anomaly_details(report):
         print(f"\n{WARN} 日期异常（{len(date_issues)} 项）{RESET}")
         for issue in date_issues:
             print(f"  {issue['msg']}")
+
+    # 同行人缺失
+    companion_missing = report.get("companion_missing", [])
+    if companion_missing:
+        print(f"\n{WARN} 同行人缺失（{len(companion_missing)} 条）{RESET}")
+        for item in companion_missing:
+            inv = item.get("invoice", {})
+            date = inv.get("date", "?") if isinstance(inv, dict) else "?"
+            print(f"  {date} | {item['msg']}")
 
 
 def print_info_items(report):
