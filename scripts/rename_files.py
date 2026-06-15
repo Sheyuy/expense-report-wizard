@@ -134,7 +134,7 @@ def preview_renames(mapping, rule):
     return renames, conflicts
 
 
-def execute_renames(renames, output_dir=None, keep_original=True):
+def execute_renames(renames, output_dir=None):
     """执行重命名操作"""
     import shutil
     
@@ -192,8 +192,7 @@ def main():
                         help="命名规则：A=日期_类别_用途_金额 B=序号_日期_类别 C=类别_日期_序号 D=日期_发票类型_金额")
     parser.add_argument("--preview", "-p", action="store_true", help="仅预览，不执行（默认）")
     parser.add_argument("--execute", "-e", action="store_true", help="执行重命名")
-    parser.add_argument("--output-dir", "-o", default="", help="输出目录（不指定则在原目录重命名）")
-    parser.add_argument("--keep-original", action="store_true", default=True, help="保留原文件（默认）")
+    parser.add_argument("--output-dir", "-o", default="", help="输出目录（指定则复制到新目录、保留原文件；不指定则在原目录重命名，原文件名会变）")
     
     args = parser.parse_args()
     
@@ -245,9 +244,9 @@ def main():
             print(f"\n📂 目标目录：{output_dir}")
             print(f"   模式：复制（原文件保留）")
         else:
-            print(f"\n📂 模式：原目录重命名")
+            print(f"\n📂 模式：原目录重命名（原文件名将改变；如需保留原件请用 --output-dir）")
         
-        results = execute_renames(renames, output_dir=output_dir, keep_original=args.keep_original)
+        results = execute_renames(renames, output_dir=output_dir)
         
         print(f"\n✅ 成功：{len(results['success'])} 个")
         for s in results["success"]:

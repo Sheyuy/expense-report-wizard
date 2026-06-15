@@ -41,6 +41,10 @@ policy.json 格式（从用户财务制度中提取）：
   }
 }
 
+可选阈值（policy.rules 下，用于豁免配置）：
+  "serial_invoice_whitelist": ["自营票务"]   连号发票额外豁免供应商（出行平台已内置）
+  "transport_exempt_pairs": [["甲市","乙市"]]  交通断链额外豁免同城对
+
 输入 JSON 格式（invoices.json）：
 [
   {
@@ -57,6 +61,13 @@ policy.json 格式（从用户财务制度中提取）：
     "city": "北京",
     "invoice_type": "增值税电子发票",
     "invoice_header": "XX科技有限公司",
+    "invoice_tax_id": "91110108MA01XXXXX",  // 购买方税号（专票税号核对用）
+    "payment_method": "个人垄付",        // “个人垄付”或“公司账户”，缺省则归入未标注
+    "nights": 1,                          // 住宿晚数（住宿单价超标核算用，缺省 1）
+    "city_tier": "一线城市",            // 城市分类，对应 accommodation_limits 的 key
+    "tax_amount": null,                   // OCR 提取的税额（税额分离优先用）
+    "tax_rate": null,                     // 税率如 0.06/0.09/0.13（无税额时用它反算）
+    "is_redletter": false,                // 是否红字/退改签冲销票（amount 为负也会被识别）
     "has_seal": true,
     "is_valid_invoice": true,
     "validity_notes": ""
@@ -73,15 +84,21 @@ from itertools import groupby
 from collections import defaultdict
 
 
-# ── 颜色输出 ──────────────────────────────────────────────────
-GREEN  = "\033[92m✅"
-YELLOW = "\033[93m🟡"
-RED    = "\033[91m🔴"
-WARN   = "\033[93m⚠️"
-INFO   = "\033[94mℹ️"
-SKIP   = "\033[90m⏭️"
-DOC    = "\033[94m📄"
-RESET  = "\033[0m"
+# ── 颜色输出（非 TTY 时自动禁用，避免转义码污染管道/文件输出） ──
+import os as _os
+_USE_COLOR = sys.stdout.isatty() and _os.environ.get("NO_COLOR") is None
+
+def _c(code, symbol):
+    return (f"\033[{code}m{symbol}" if _USE_COLOR else symbol)
+
+GREEN  = _c("92", "✅")
+YELLOW = _c("93", "🟡")
+RED    = _c("91", "🔴")
+WARN   = _c("93", "⚠️")
+INFO   = _c("94", "ℹ️")
+SKIP   = _c("90", "⏭️")
+DOC    = _c("94", "📄")
+RESET  = ("\033[0m" if _USE_COLOR else "")
 
 # ── 发票类型常量 ──────────────────────────────────────────────
 # 正规发票类型
@@ -112,10 +129,25 @@ HEADER_CHECK_TYPES = {
 
 # 非发票凭证集合
 NON_INVOICE_TYPES = {
-    DOC_TYPE_EXPENSE_LIST, DOC_TYPE_RECEIPT, 
-    DOC_TYPE_PAYMENT_RECORD, DOC_TYPE_BOOKING_CONFIRM,
+    DOC_TYPE_EXPENSE_LIST, DOC_TYPE_RECEIPT,     DOC_TYPE_PAYMENT_RECORD, DOC_TYPE_BOOKING_CONFIRM,
     DOC_TYPE_SHOPPING_SLIP
 }
+
+# 连号发票豁免：出行/票务平台开票天然连号（同一购票渠道批量出票），不算异常。
+# 可在 policy.rules.serial_invoice_whitelist 追加自定义豁免供应商。
+SERIAL_VENDOR_WHITELIST = {
+    "12306", "中国铁路", "携程", "飞猪", "同程", "去哪儿", "高德打车",
+    "滴滴出行", "滴滴", "东航", "南航", "国航", "航空公司",
+}
+
+# 交通断链豁免：同城/近郊城市对（距离近，无需跨城交通凭证）。
+# 诚实说明：本脚本不做地理距离计算，而是用可配置的同城群白名单。
+# 可在 policy.rules.transport_exempt_pairs 追加自定义豁免城市对。
+TRANSPORT_EXEMPT_CLUSTERS = [
+    {"广州", "佛山"}, {"深圳", "东莞"}, {"上海", "苏州", "昆山"},
+    {"北京", "廊坊"}, {"成都", "德阳"}, {"杭州", "绍兴"},
+    {"西安", "咸阳"}, {"长沙", "湘潭", "株洲"},
+]
 
 
 def colored(symbol, text):
@@ -278,14 +310,41 @@ def check_invoice_validity(invoices, company_name="", company_tax_id=""):
                         "msg": f"[抬头错误] 购买方「{inv_header}」与贵司「{company_name}」完全不符 → 需重新开票",
                         "source": f"公司全称：{company_name}"
                     })
-    
+
+        # ── 税号核对（仅对需抬头核对类型、且已提供公司税号时） ──
+        if inv_type in HEADER_CHECK_TYPES and company_tax_id:
+            inv_tax_id = (inv.get("invoice_tax_id", "") or "").strip()
+            std_tax_id = company_tax_id.strip()
+            if inv_tax_id:
+                if inv_tax_id.upper() != std_tax_id.upper():
+                    results.append({
+                        "level": "error",
+                        "invoice": inv,
+                        "check": "tax_id",
+                        "msg": f"[税号不符] 购买方税号「{inv_tax_id}」与贵司税号「{std_tax_id}」不一致 → 专票不可抵扣，需重新开票",
+                        "source": f"公司税号：{std_tax_id}"
+                    })
+            elif inv_type == INVOICE_TYPE_VAT_SPECIAL:
+                # 专票必须有购买方税号，缺失则提醒人工核实
+                results.append({
+                    "level": "warn",
+                    "invoice": inv,
+                    "check": "tax_id",
+                    "msg": f"[税号缺失] 增值税专用发票未识别到购买方税号 → 请人工核实是否影响抵扣",
+                    "source": f"公司税号：{std_tax_id}"
+                })
+
     return results
 
 
 # ── 1. 连号发票检测（结构化检查，始终执行） ───────────────────
-def check_serial_invoices(invoices, threshold=3):
-    """检测同一供应商是否存在连续发票号码"""
+def check_serial_invoices(invoices, threshold=3, whitelist=None):
+    """检测同一供应商是否存在连续发票号码。
+    出行/票务平台（如 12306/携程）天然连号，豁免。"""
     issues = []
+    exempt = set(SERIAL_VENDOR_WHITELIST)
+    if whitelist:
+        exempt |= set(whitelist)
     
     vendor_map = defaultdict(list)
     for inv in invoices:
@@ -293,7 +352,11 @@ def check_serial_invoices(invoices, threshold=3):
             # 跳过非发票凭证
             if inv.get("invoice_type") in NON_INVOICE_TYPES:
                 continue
-            vendor_map[inv["vendor"]].append(inv["invoice_id"])
+            # 跳过出行平台白名单（天然连号不算异常）
+            vendor = inv["vendor"]
+            if any(w in vendor for w in exempt):
+                continue
+            vendor_map[vendor].append(inv["invoice_id"])
     
     for vendor, ids in vendor_map.items():
         numeric_ids = []
@@ -469,10 +532,23 @@ def check_accommodation_gaps(invoices, resident_city=""):
 
 
 # ── 4. 交通断链检测（结构化检查，始终执行） ───────────────────
-def check_transportation_gaps(invoices):
-    """检测城市间移动是否有对应交通发票"""
+def check_transportation_gaps(invoices, exempt_pairs=None):
+    """检测城市间移动是否有对应交通发票。
+    同城/近郊城市对（距离近）豁免。"""
     valid_invoices = [inv for inv in invoices if inv.get("is_valid_invoice", True)]
     issues = []
+
+    # 组装豁免城市群（内置 + policy 自定义）
+    clusters = [set(c) for c in TRANSPORT_EXEMPT_CLUSTERS]
+    if exempt_pairs:
+        for pair in exempt_pairs:
+            clusters.append(set(pair))
+
+    def same_cluster(a, b):
+        for cl in clusters:
+            if any(a in c or c in a for c in cl) and any(b in c or c in b for c in cl):
+                return True
+        return False
     
     date_cities = defaultdict(set)
     for inv in valid_invoices:
@@ -509,6 +585,9 @@ def check_transportation_gaps(invoices):
                     for c in cities1
                 )
                 if not has_route and transport_routes:
+                    # 同城/近郊豁免：新城市与当天任一城市同属一个豁免群则不报
+                    if any(same_cluster(new_city, c) for c in cities1):
+                        continue
                     issues.append({
                         "from_date": d1,
                         "to_date": d2,
@@ -521,6 +600,47 @@ def check_transportation_gaps(invoices):
 
 
 # ── 5. 大额单笔预警（阈值检查，需要政策） ─────────────────────
+def check_accommodation_price(invoices, policy=None):
+    """
+    检查住宿单晚单价是否超过政策上限。
+    accommodation_limits 按城市分类（如 "一线城市":500, "其他城市":350）。
+    发票用 inv['city_tier'] 指定城市分类；未标明时用默认档（最宽限额，不误报）。
+    没有政策时返回跳过标记，不做任何阈值判定。
+    """
+    limits = get_policy_value(policy, "accommodation_limits")
+    source = policy.get("source", "用户口述") if policy else ""
+
+    if not limits:
+        return [{
+            "level": "skip", "invoice": None,
+            "msg": "[缺少依据] 未提供财务制度，住宿单价检查跳过 → 如需检查，请提供贵司住宿标准",
+            "source": ""
+        }]
+
+    default_limit = max(limits.values())
+    results = []
+    accommodation = [inv for inv in invoices
+                     if inv.get("category") == "住宿" and inv.get("is_valid_invoice", True)]
+    for inv in accommodation:
+        amount = inv["amount"]
+        nights = inv.get("nights") or 1
+        unit_price = amount / nights if nights else amount
+        tier = inv.get("city_tier")
+        if tier and tier in limits:
+            limit = limits[tier]
+            tier_label = tier
+        else:
+            limit = default_limit
+            tier_label = "未分类（按最宽限额）"
+        if unit_price > limit:
+            results.append({
+                "level": "error", "invoice": inv,
+                "msg": f"[住宿超标] {inv.get('city','')}住宿单价 ¥{unit_price:.2f}/晚（{nights}晚共¥{amount:.2f}），贵司标准 ¥{limit}/晚（{tier_label}） → 建议附说明或调整",
+                "source": f"依据：{source}，住宿上限¥{limit}/晚"
+            })
+    return results
+
+
 def check_large_amounts(invoices, policy=None):
     """
     标记单笔超过政策标准的发票。
@@ -538,9 +658,12 @@ def check_large_amounts(invoices, policy=None):
         }]
     
     valid_invoices = [inv for inv in invoices if inv.get("is_valid_invoice", True)]
-    large = [inv for inv in valid_invoices if inv["amount"] >= threshold]
-    for inv in large:
-        inv["_source"] = f"依据：{source}，大额标准¥{threshold}"
+    large = []
+    for inv in valid_invoices:
+        if inv["amount"] >= threshold:
+            tagged = dict(inv)  # 不污染输入，返回副本
+            tagged["_source"] = f"依据：{source}，大额标准¥{threshold}"
+            large.append(tagged)
     
     return large
 
@@ -593,6 +716,7 @@ def run_all_checks(invoices, args, policy=None):
         "invoice_validity": [],
         "dining_issues": [],
         "accommodation_gaps": [],
+        "accommodation_price": [],
         "transport_gaps": [],
         "large_amounts": [],
         "date_validity": [],
@@ -606,7 +730,10 @@ def run_all_checks(invoices, args, policy=None):
     # 结构化检查（始终执行）
     if check_type in ("all", "serial-invoice"):
         serial_threshold = get_policy_value(policy, "serial_invoice_threshold", 3)
-        report["serial_invoices"] = check_serial_invoices(invoices, threshold=serial_threshold)
+        report["serial_invoices"] = check_serial_invoices(
+            invoices, threshold=serial_threshold,
+            whitelist=get_policy_value(policy, "serial_invoice_whitelist")
+        )
     
     # 发票有效性检查（始终执行）
     if check_type in ("all", "validity"):
@@ -621,7 +748,10 @@ def run_all_checks(invoices, args, policy=None):
         )
     
     if check_type in ("all", "transport"):
-        report["transport_gaps"] = check_transportation_gaps(invoices)
+        report["transport_gaps"] = check_transportation_gaps(
+            invoices,
+            exempt_pairs=get_policy_value(policy, "transport_exempt_pairs")
+        )
     
     if check_type in ("all", "date"):
         report["date_validity"] = check_date_validity(
@@ -640,6 +770,9 @@ def run_all_checks(invoices, args, policy=None):
     
     if check_type in ("all", "large"):
         report["large_amounts"] = check_large_amounts(invoices, policy=policy)
+
+    if check_type in ("all", "accommodation-price"):
+        report["accommodation_price"] = check_accommodation_price(invoices, policy=policy)
     
     return report
 
@@ -654,6 +787,9 @@ def has_severe_issues(report):
         return True
     dining_errors = [d for d in report["dining_issues"] if d.get("level") == "error"]
     if dining_errors:
+        return True
+    acc_price_errors = [a for a in report.get("accommodation_price", []) if a.get("level") == "error"]
+    if acc_price_errors:
         return True
     return False
 
@@ -675,6 +811,9 @@ def generate_wecom_message(report):
         dup_issues = [v for v in validity_errors if v.get("check") == "duplicate"]
         if header_issues:
             lines.append(f"2. 抬头不符：发现 {len(header_issues)} 张发票抬头错误")
+        tax_issues = [v for v in validity_errors if v.get("check") == "tax_id"]
+        if tax_issues:
+            lines.append(f"6. 税号不符：发现 {len(tax_issues)} 张专票税号不一致")
         if seal_issues:
             lines.append(f"3. 发票章缺失：发现 {len(seal_issues)} 张定额发票未盖章")
         if dup_issues:
@@ -684,6 +823,11 @@ def generate_wecom_message(report):
     if dining_errors:
         count += len(dining_errors)
         lines.append(f"5. 餐饮超标：发现 {len(dining_errors)} 项严重超标")
+    
+    acc_price_errors = [a for a in report.get("accommodation_price", []) if a.get("level") == "error"]
+    if acc_price_errors:
+        count += len(acc_price_errors)
+        lines.append(f"7. 住宿超标：发现 {len(acc_price_errors)} 张住宿单价超标")
     
     if count == 0:
         return None
@@ -720,6 +864,9 @@ def print_summary_table(report):
     errors = [d for d in dining if d.get("level") == "error"]
     warns = [d for d in dining if d.get("level") == "warn"]
     acc_gaps = report["accommodation_gaps"]
+    acc_price = report.get("accommodation_price", [])
+    acc_price_skipped = acc_price and isinstance(acc_price[0], dict) and acc_price[0].get("level") == "skip"
+    acc_price_errors = [a for a in acc_price if a.get("level") == "error"]
     trans_gaps = report["transport_gaps"]
     large = report["large_amounts"]
     large_skipped = large and isinstance(large[0], dict) and large[0].get("level") == "skip"
@@ -755,6 +902,12 @@ def print_summary_table(report):
         dining_status = "✅ 正常"
     
     acc_status = f"⚠️ {len(acc_gaps)} 天缺失" if acc_gaps else "✅ 完整"
+    if acc_price_skipped:
+        acc_price_status = "⏭️ 无制度跳过"
+    elif acc_price_errors:
+        acc_price_status = f"🔴 {len(acc_price_errors)} 项超标"
+    else:
+        acc_price_status = "✅ 正常"
     trans_status = f"⚠️ {len(trans_gaps)} 处断链" if trans_gaps else "✅ 无断链"
     
     if large_skipped:
@@ -771,6 +924,7 @@ def print_summary_table(report):
     print(f"| 抬头核对 | 有效性 | {header_status} | {len(header_issues)} 项 |")
     print(f"| 餐饮人均 | 阈值 | {dining_status} | {'跳过' if dining_skipped else f'🟡{len(warns)} 🔴{len(errors)}'} |")
     print(f"| 住宿缺失 | 结构化 | {acc_status} | {len(acc_gaps)} 天 |")
+    print(f"| 住宿单价 | 阈值 | {acc_price_status} | {'跳过' if acc_price_skipped else f'{len(acc_price_errors)} 张超标'} |")
     print(f"| 交通断链 | 结构化 | {trans_status} | {len(trans_gaps)} 处 |")
     companion_missing = report.get("companion_missing", [])
     companion_status = "✅" if not companion_missing else f"⚠️ {len(companion_missing)} 条"
@@ -854,6 +1008,18 @@ def print_anomaly_details(report):
         for gap in acc_gaps:
             print(f"  {gap['msg']}")
     
+    # 住宿单价超标
+    acc_price = report.get("accommodation_price", [])
+    acc_price_errors = [a for a in acc_price if a.get("level") == "error"]
+    if acc_price_errors:
+        print(f"\n{RED} 住宿超标（{len(acc_price_errors)} 张）{RESET}")
+        for a in acc_price_errors:
+            inv = a.get("invoice", {})
+            date = inv.get("date", "?") if isinstance(inv, dict) else "?"
+            source = a.get("source", "")
+            source_str = f"（{source}）" if source else ""
+            print(f"  {date} | {a['msg']}{source_str}")
+
     # 交通断链
     trans_gaps = report["transport_gaps"]
     if trans_gaps:
@@ -888,7 +1054,7 @@ def print_info_items(report):
     elif large:
         print(f"\n{INFO} 大额发票提醒（{len(large)} 张）{RESET}")
         for inv in large:
-            source = inv.pop("_source", "")
+            source = inv.get("_source", "")
             source_str = f"（{source}）" if source else ""
             print(f"  {inv['date']} | {inv['description']} — ¥{inv['amount']:.2f}{source_str}")
 
@@ -905,6 +1071,7 @@ def print_report(report):
         [v for v in report.get("invoice_validity", []) if v.get("level") in ("error", "warn", "non_invoice")],
         [d for d in report["dining_issues"] if d.get("level") in ("error", "warn")],
         report["accommodation_gaps"],
+        [a for a in report.get("accommodation_price", []) if a.get("level") == "error"],
         report["transport_gaps"],
         report.get("date_validity", [])
     ])
@@ -936,10 +1103,11 @@ def print_report(report):
     validity_errors = [v for v in report.get("invoice_validity", []) if v.get("level") == "error"]
     errors = [d for d in report["dining_issues"] if d.get("level") == "error"]
     acc_gaps = report["accommodation_gaps"]
+    acc_price_errors = [a for a in report.get("accommodation_price", []) if a.get("level") == "error"]
     trans_gaps = report["transport_gaps"]
     date_issues = report.get("date_validity", [])
     
-    total_issues = len([x for x in [serial, validity_errors, errors, acc_gaps, trans_gaps, date_issues] if x])
+    total_issues = len([x for x in [serial, validity_errors, errors, acc_gaps, acc_price_errors, trans_gaps, date_issues] if x])
     print("\n" + "-"*60)
     if total_issues == 0:
         if report.get("has_policy"):
@@ -965,7 +1133,7 @@ def main():
     parser.add_argument("--company-name", default="", help="公司全称（用于抬头核对）")
     parser.add_argument("--company-tax-id", default="", help="公司税号（用于增值税发票税号核对）")
     parser.add_argument("--check", default="all",
-                        choices=["all", "serial-invoice", "validity", "dining", "accommodation", "transport", "large", "date"],
+                        choices=["all", "serial-invoice", "validity", "dining", "accommodation", "accommodation-price", "transport", "large", "date"],
                         help="指定检查项（默认 all）")
     parser.add_argument("--resident-city", default="", help="用户常驻城市（用于住宿缺失判断）")
     parser.add_argument("--trip-start", default="", help="出差起始日期（YYYY-MM-DD）")
